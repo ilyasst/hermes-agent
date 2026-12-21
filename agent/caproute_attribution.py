@@ -43,6 +43,12 @@ _FIELDS = (
     ("X-Caproute-Conversation", "CAPROUTE_CONVERSATION"),
 )
 
+#: Queue priority for this run's model calls. caproute passes the
+#: ``X-Foxdie-Priority`` header on to Foxdie, which serves higher classes
+#: first on a shared GPU. Only these values are sent; anything else is
+#: dropped rather than forwarded, since Foxdie would read it as "normal".
+PRIORITIES = ("low", "normal", "high")
+
 
 #: The auxiliary function a client is being built for, if any.
 #:
@@ -109,6 +115,9 @@ def headers() -> dict[str, str]:
         cleaned = _clean(os.environ.get(variable) or "")
         if cleaned:
             found[header] = cleaned
+    priority = _clean(os.environ.get("CAPROUTE_PRIORITY") or "").lower()
+    if priority in PRIORITIES:
+        found["X-Foxdie-Priority"] = priority
     app = _clean(os.environ.get("CAPROUTE_APP") or "")
     if not found and not app:
         return {}

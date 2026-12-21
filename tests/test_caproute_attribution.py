@@ -42,7 +42,8 @@ def _apply(stub, env):
     with mock.patch.dict(os.environ, env, clear=False):
         for key in ("CAPROUTE_OPERATION", "CAPROUTE_JOB", "CAPROUTE_RUN_ID",
                     "CAPROUTE_WORK_ITEM_TYPE", "CAPROUTE_WORK_ITEM_ID",
-                    "CAPROUTE_APP", "CAPROUTE_CONVERSATION"):
+                    "CAPROUTE_APP", "CAPROUTE_CONVERSATION",
+                    "CAPROUTE_PRIORITY"):
             if key not in env:
                 os.environ.pop(key, None)
         merged = stub._with_caproute_attribution(dict(stub._client_kwargs))
@@ -300,6 +301,30 @@ class ConversationAttributionTests(unittest.TestCase):
         for bad in ("\r", "\n", "\t"):
             self.assertNotIn(bad, value)
         self.assertEqual(len(value), 160)
+
+
+class PriorityAttributionTests(unittest.TestCase):
+    """The parent can ask for a queue priority; only known values pass."""
+
+    def test_priority_is_sent_as_the_foxdie_header(self):
+        got = _apply(_Stub(), {"CAPROUTE_PRIORITY": "high", "CAPROUTE_JOB": "j"})
+        self.assertEqual(got["X-Foxdie-Priority"], "high")
+        self.assertEqual(got["X-Caproute-Job"], "j")
+
+    def test_priority_is_normalised(self):
+        got = _apply(_Stub(), {"CAPROUTE_PRIORITY": " Low\n"})
+        self.assertEqual(got["X-Foxdie-Priority"], "low")
+
+    def test_unknown_priority_is_dropped(self):
+        got = _apply(_Stub(), {"CAPROUTE_PRIORITY": "urgent", "CAPROUTE_JOB": "j"})
+        self.assertNotIn("X-Foxdie-Priority", got)
+
+    def test_unset_priority_sends_no_header(self):
+        got = _apply(_Stub(), {"CAPROUTE_JOB": "j"})
+        self.assertNotIn("X-Foxdie-Priority", got)
+
+    def test_unknown_priority_alone_stays_silent(self):
+        self.assertIsNone(_apply(_Stub(), {"CAPROUTE_PRIORITY": "urgent"}))
 
 
 if __name__ == "__main__":
