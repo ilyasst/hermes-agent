@@ -236,3 +236,182 @@ def test_telegram_adapter_dispatches_the_same_generated_handler(monkeypatch):
         )
     )
     assert seen[-1] == ("message-unhandled",)
+
+
+# ── media, location and other commands in a GW-owned topic ───────────────
+
+def _media_module(*, claims=True, result=True, fail_claim=False, fail_handle=False, seen=None):
+    seen = seen if seen is not None else []
+    mod = ModuleType("media_handler")
+
+    def is_media(message):
+        seen.append(("claim", message))
+        if fail_claim:
+            raise RuntimeError("boom")
+        return claims
+
+    async def handle(message, adapter_name):
+        seen.append(("handle", message, adapter_name))
+        if fail_handle:
+            raise RuntimeError("boom")
+        return result
+
+    mod.is_gw_card_media = is_media
+    mod.handle_gw_card_media = handle
+    return mod, seen
+
+
+def test_offer_media_without_the_pair_changes_nothing():
+    older = ModuleType("older")
+    older.is_gw_card_message = lambda _m: True
+    half = ModuleType("half")
+    half.is_gw_card_media = lambda _m: True
+    for mod in (None, older, half):
+        assert asyncio.run(gw_cards.offer_media(mod, object(), "telegram")) is False
+
+
+def test_offer_media_consumes_only_what_is_claimed():
+    message = object()
+    mod, seen = _media_module(claims=False)
+    assert asyncio.run(gw_cards.offer_media(mod, message, "telegram")) is False
+    assert seen == [("claim", message)]
+
+    mod, seen = _media_module()
+    assert asyncio.run(gw_cards.offer_media(mod, message, "telegram")) is True
+    assert seen == [("claim", message), ("handle", message, "telegram")]
+
+
+def test_offer_media_fails_open_before_the_claim_and_closed_after():
+    message = object()
+    mod, seen = _media_module(fail_claim=True)
+    assert asyncio.run(gw_cards.offer_media(mod, message, "telegram")) is False
+    assert [kind for kind, *_ in seen] == ["claim"]
+
+    # Claimed and then failed: logged, never handed to the chat agent.
+    mod, _ = _media_module(fail_handle=True)
+    assert asyncio.run(gw_cards.offer_media(mod, message, "telegram")) is True
+    # Only an explicit False gives the message back.
+    mod, _ = _media_module(result=False)
+    assert asyncio.run(gw_cards.offer_media(mod, message, "telegram")) is False
+    mod, _ = _media_module(result=None)
+    assert asyncio.run(gw_cards.offer_media(mod, message, "telegram")) is True
+
+
+def _media_adapter(monkeypatch, mod, *, authorized=True):
+    from plugins.platforms.telegram import adapter as telegram_adapter
+    from plugins.platforms.telegram.adapter import TelegramAdapter
+
+    order = []
+    monkeypatch.setattr(telegram_adapter, "gw_cards_handler", lambda: mod)
+    monkeypatch.setattr(TelegramAdapter, "name", property(lambda _self: "telegram"))
+    adapter = object.__new__(TelegramAdapter)
+
+    def auth(_message):
+        order.append("auth")
+        return authorized
+
+    def should(_message, **_kw):
+        order.append("filter")
+        return False
+
+    adapter._is_user_authorized_from_message = auth
+    adapter._should_process_message = should
+    adapter._should_observe_unmentioned_group_message = lambda _m: False
+    return adapter, order
+
+
+def _spy_module(seen, order, *, claims=True):
+    mod = ModuleType("media_handler")
+    mod.is_gw_card_command = lambda _t: False
+    mod.is_gw_card = lambda _d: False
+    mod.is_gw_card_media = lambda m: seen.append("claim") or claims
+
+    async def handle(message, name):
+        order.append("offered")
+        seen.append("handle")
+        return True
+
+    mod.handle_gw_card_media = handle
+    return mod
+
+
+def test_media_is_offered_after_authorization_and_before_the_filter(monkeypatch):
+    seen = []
+    adapter, order = _media_adapter(monkeypatch, None)
+    mod = _spy_module(seen, order)
+    from plugins.platforms.telegram import adapter as telegram_adapter
+    monkeypatch.setattr(telegram_adapter, "gw_cards_handler", lambda: mod)
+    message = type("M", (), {"caption": None})()
+    update = type("U", (), {"message": message, "update_id": 1})()
+
+    asyncio.run(adapter._handle_media_message(update, None))
+
+    assert order == ["auth", "offered"]  # the native filter never ran
+    assert seen == ["claim", "handle"]
+
+
+def test_unauthorized_media_is_never_offered(monkeypatch):
+    seen = []
+    adapter, order = _media_adapter(monkeypatch, None, authorized=False)
+    mod = _spy_module(seen, order)
+    from plugins.platforms.telegram import adapter as telegram_adapter
+    monkeypatch.setattr(telegram_adapter, "gw_cards_handler", lambda: mod)
+    message = type("M", (), {"caption": None})()
+
+    asyncio.run(adapter._handle_media_message(
+        type("U", (), {"message": message, "update_id": 1})(), None))
+
+    assert seen == [] and order == ["auth"]
+
+
+def test_media_with_an_older_handler_continues_unchanged(monkeypatch):
+    older = ModuleType("older")
+    older.is_gw_card = lambda _d: False
+    older.is_gw_card_command = lambda _t: False
+    adapter, order = _media_adapter(monkeypatch, older)
+    message = type("M", (), {"caption": None})()
+
+    asyncio.run(adapter._handle_media_message(
+        type("U", (), {"message": message, "update_id": 1})(), None))
+
+    assert order == ["auth", "filter"]
+
+
+def test_unclaimed_media_continues_to_the_native_filter(monkeypatch):
+    seen = []
+    adapter, order = _media_adapter(monkeypatch, None)
+    mod = _spy_module(seen, order, claims=False)
+    from plugins.platforms.telegram import adapter as telegram_adapter
+    monkeypatch.setattr(telegram_adapter, "gw_cards_handler", lambda: mod)
+    message = type("M", (), {"caption": None})()
+
+    asyncio.run(adapter._handle_media_message(
+        type("U", (), {"message": message, "update_id": 1})(), None))
+
+    assert order == ["auth", "filter"] and seen == ["claim"]
+
+
+def test_location_and_plain_commands_are_offered_too(monkeypatch):
+    seen = []
+    adapter, order = _media_adapter(monkeypatch, None)
+    mod = _spy_module(seen, order)
+    from plugins.platforms.telegram import adapter as telegram_adapter
+    monkeypatch.setattr(telegram_adapter, "gw_cards_handler", lambda: mod)
+
+    pin = type("M", (), {"location": None, "venue": None})()
+    adapter._effective_update_message = lambda _u: pin
+    asyncio.run(adapter._handle_location_message(object(), None))
+    assert order == ["auth", "offered"]
+
+    order.clear()
+    command = type("M", (), {"text": "/status"})()
+    adapter._effective_update_message = lambda _u: command
+    asyncio.run(adapter._handle_command(object(), None))
+    assert order == ["auth", "offered"]
+
+    # An unauthorized command sender is not offered to GW.
+    order.clear()
+    seen.clear()
+    adapter._is_user_authorized_from_message = lambda _m: order.append("auth") or False
+    asyncio.run(adapter._handle_command(object(), None))
+    assert "handle" not in seen

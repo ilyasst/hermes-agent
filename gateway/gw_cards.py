@@ -135,6 +135,36 @@ def enable_message_forwarding(mod: ModuleType | None) -> bool:
     return True
 
 
+async def offer_media(mod: ModuleType | None, message: object, adapter_name: str) -> bool:
+    """Offer a media, location or non-GW command message to the generated handler.
+
+    True means the handler consumed it and the caller must stop.  The pair
+    ``is_gw_card_media`` / ``handle_gw_card_media`` is optional: a handler
+    rendered before it existed has neither, and the message continues
+    unchanged.  Until the handler claims the message every failure fails
+    OPEN; once it has claimed it, nothing is handed back.  A claimed message
+    that the handler fails to process is logged and still consumed, and only
+    an explicit ``False`` from the handler gives the message back.
+    """
+    if mod is None:
+        return False
+    try:
+        is_media = getattr(mod, "is_gw_card_media", None)
+        handle = getattr(mod, "handle_gw_card_media", None)
+        if not (callable(is_media) and callable(handle)):
+            return False
+        if not is_media(message):
+            return False
+    except Exception:
+        logger.exception("GW Cards media claim failed; leaving message to the native chain")
+        return False
+    try:
+        return (await handle(message, adapter_name)) is not False
+    except Exception:
+        logger.exception("GW Cards media message failed")
+        return True
+
+
 def command_menu_entries() -> list[tuple[str, str]]:
     """Menu entries the installed handler can actually dispatch.
 

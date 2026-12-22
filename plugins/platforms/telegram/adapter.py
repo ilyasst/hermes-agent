@@ -264,6 +264,7 @@ from gateway.config import Platform, PlatformConfig
 from gateway.gw_cards import (
     claims as gw_cards_claims,
     enable_message_forwarding as gw_cards_enable_message_forwarding,
+    offer_media as gw_cards_offer_media,
     handler as gw_cards_handler,
 )
 from gateway.platforms.base import (
@@ -8961,6 +8962,12 @@ class TelegramAdapter(BasePlatformAdapter):
             except Exception:
                 logger.exception("[%s] GW Cards command failed", self.name)
             return
+        # Any other command in a GW-owned topic (the instance manager's) is
+        # offered to the handler too, for an authorized sender only.
+        if self._is_user_authorized_from_message(msg) and await gw_cards_offer_media(
+            cards, msg, self.name
+        ):
+            return
         if not self._should_process_message(msg, is_command=True):
             return
         if not self._is_user_authorized_from_message(msg):
@@ -8989,6 +8996,8 @@ class TelegramAdapter(BasePlatformAdapter):
                 getattr(getattr(msg, "from_user", None), "id", None),
                 getattr(getattr(msg, "chat", None), "id", None),
             )
+            return
+        if await gw_cards_offer_media(gw_cards_handler(), msg, self.name):
             return
         if not self._should_process_message(msg):
             if self._should_observe_unmentioned_group_message(msg):
@@ -9193,6 +9202,10 @@ class TelegramAdapter(BasePlatformAdapter):
                 getattr(getattr(update.message, "from_user", None), "id", None),
                 getattr(getattr(update.message, "chat", None), "id", None),
             )
+            return
+        # Photos, voice notes, files and stickers in a GW-owned topic go to the
+        # generated handler before mention filtering, as text does.
+        if await gw_cards_offer_media(gw_cards_handler(), update.message, self.name):
             return
         if not self._should_process_message(update.message):
             if self._should_observe_unmentioned_group_message(update.message):
