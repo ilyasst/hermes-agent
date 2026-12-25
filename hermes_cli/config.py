@@ -1023,6 +1023,12 @@ DEFAULT_CONFIG = {
         # (docker/modal/ssh — they have their own probe).  Set False to
         # disable entirely.
         "environment_probe": True,
+        # FORK-LOCAL (#33): When a model returns no structured tool_calls and
+        # its visible content (optionally wrapped in one Markdown code fence)
+        # is exactly one JSON object {"name": <enabled tool>, "args"|"arguments"|"parameters": {...}},
+        # convert it into one structured tool call and run it through the
+        # normal tool-call path. Set False to disable.
+        "text_tool_call_fallback": True,
         # Embedder-supplied environment description appended to the system
         # prompt's environment-hints block. Lets a host that wraps Hermes
         # (sandbox runner, managed platform) explain the runtime environment

@@ -841,6 +841,12 @@ agent:
   # Default 3.
   # max_verify_nudges: 3
 
+  # Rescue a plain-text JSON tool call emitted with no structured tool_calls
+  # (exact single object {"name": <enabled tool>, "args"|"arguments"|"parameters": {...}},
+  # optionally wrapped in one Markdown code fence) through the normal tool-call
+  # path. Default true.
+  # text_tool_call_fallback: true
+
   # Enable verbose logging
   verbose: false
   
