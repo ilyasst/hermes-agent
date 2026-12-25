@@ -206,6 +206,7 @@ def agent_env():
         yield agent, _MockOpenAIHandler
     finally:
         srv.shutdown()
+        srv.server_close()
         shutil.rmtree(test_home, ignore_errors=True)
         if prev_home is None:
             os.environ.pop("HERMES_HOME", None)
@@ -522,3 +523,34 @@ def test_loop_leaves_existing_structured_tool_calls_unchanged(agent_env):
 
     assert result["final_response"] == "Done."
     assert executed == [[("call_existing_1", "todo")]]
+
+
+def test_converted_call_drops_replayed_output_text_but_keeps_reasoning():
+    # The Responses transport keeps the raw output-text items and replays them;
+    # once the text is a tool call, it must not come back as a visible answer.
+    from agent.conversation_loop import _apply_text_tool_call, _parse_plain_text_tool_call
+    from agent.transports.types import NormalizedResponse
+
+    text = '{"name":"todo","args":{"todos":[]}}'
+    message = NormalizedResponse(
+        content=text, tool_calls=None, finish_reason="stop",
+        provider_data={
+            "codex_message_items": [{"type": "message", "phase": "final_answer",
+                                     "content": [{"type": "output_text", "text": text}]}],
+            "codex_reasoning_items": [{"type": "reasoning", "id": "rs_1"}],
+        },
+    )
+    parsed = _parse_plain_text_tool_call(text, {"todo"})
+    assert parsed is not None
+    _apply_text_tool_call(message, *parsed)
+    assert message.codex_message_items is None
+    assert message.provider_data["codex_reasoning_items"] == [{"type": "reasoning", "id": "rs_1"}]
+    assert [tc.function.name for tc in message.tool_calls] == ["todo"]
+    assert not message.content
+
+
+@pytest.mark.parametrize("constant", ["NaN", "Infinity", "-Infinity"])
+def test_parse_refuses_non_standard_json_constants(constant):
+    from agent.conversation_loop import _parse_plain_text_tool_call
+
+    assert _parse_plain_text_tool_call('{"name":"todo","args":{"x":%s}}' % constant, {"todo"}) is None

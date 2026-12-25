@@ -773,7 +773,11 @@ def _parse_plain_text_tool_call(
         return None
 
     try:
-        parsed = json.loads(candidate, object_pairs_hook=_reject_duplicate_json_keys)
+        parsed = json.loads(
+            candidate,
+            object_pairs_hook=_reject_duplicate_json_keys,
+            parse_constant=_reject_json_constant,
+        )
     except (json.JSONDecodeError, ValueError, TypeError):
         return None
 
@@ -803,6 +807,27 @@ def _parse_plain_text_tool_call(
         function=SimpleNamespace(name=tool_name, arguments=args_json),
     )
     return tool_call, content[:prefix_end].rstrip()
+
+
+def _apply_text_tool_call(assistant_message: Any, tool_call: Any, remaining_content: str) -> None:
+    """Make a reply whose text was a tool call carry that call instead of the text.
+
+    The Responses transport also keeps the reply's raw output-text items in
+    ``provider_data["codex_message_items"]`` and replays them verbatim, so the
+    text would come back as a visible answer next to the converted call.
+    Reasoning items and other provider metadata are kept.
+    """
+    assistant_message.tool_calls = [tool_call]
+    assistant_message.content = remaining_content
+    provider_data = getattr(assistant_message, "provider_data", None)
+    if isinstance(provider_data, dict) and "codex_message_items" in provider_data:
+        assistant_message.provider_data = {
+            key: value for key, value in provider_data.items() if key != "codex_message_items"
+        }
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"non-standard JSON constant: {token}")
 
 
 def _content_policy_blocked_result(
@@ -5560,8 +5585,7 @@ def run_conversation(
                 )
                 if _parsed_text_tc is not None:
                     _text_tc, _remaining_content = _parsed_text_tc
-                    assistant_message.tool_calls = [_text_tc]
-                    assistant_message.content = _remaining_content
+                    _apply_text_tool_call(assistant_message, _text_tc, _remaining_content)
                     finish_reason = "tool_calls"
                     logger.info(
                         "Converted plain-text tool call to structured call: %s",
