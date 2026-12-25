@@ -26,6 +26,7 @@ import threading
 import time
 import uuid
 from typing import Any, Dict, List, Optional
+from types import SimpleNamespace
 
 from agent.codex_responses_adapter import _summarize_user_message_for_log
 from agent.conversation_compression import (
@@ -711,6 +712,122 @@ def _invalid_tool_name_error_content(name: str, valid_tool_names) -> str:
         )
     available = ", ".join(sorted(valid_tool_names))
     return f"Tool '{name}' does not exist. Available tools: {available}"
+
+
+_TEXT_TOOL_CALL_ARG_KEYS = frozenset({"args", "arguments", "parameters"})
+_LEADING_REASONING_BLOCK_RE = re.compile(
+    r"^\s*<(think|thinking|reasoning|thought|REASONING_SCRATCHPAD)\b[^>]*>"
+    r".*?</\1>\s*",
+    flags=re.DOTALL | re.IGNORECASE,
+)
+_MARKDOWN_CODE_FENCE_RE = re.compile(
+    r"^```[^\r\n`]*\r?\n(.*)\r?\n[ \t]*```$",
+    flags=re.DOTALL,
+)
+
+
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"duplicate JSON key: {key}")
+        obj[key] = value
+    return obj
+
+
+def _parse_plain_text_tool_call(
+    content: Any,
+    valid_tool_names: Any,
+) -> Optional[tuple[SimpleNamespace, str]]:
+    """Parse an assistant message whose visible text is one exact JSON tool call.
+
+    Accepts only ``{"name": <str>, "args" | "arguments" | "parameters": <dict>}``
+    after stripping whitespace, optional leading closed reasoning blocks, and
+    at most one surrounding Markdown code fence. ``name`` must match an enabled
+    tool in ``valid_tool_names`` verbatim.
+
+    Returns ``(tool_call, remaining_content)`` with a fresh adapter-shaped
+    tool-call object (``.id``, ``.type``, ``.function.name``,
+    ``.function.arguments``) and ``remaining_content`` cleared of visible text,
+    or ``None`` if the content does not match strictly.
+    """
+    if not isinstance(content, str) or not valid_tool_names:
+        return None
+
+    prefix_end = 0
+    while True:
+        match = _LEADING_REASONING_BLOCK_RE.match(content, prefix_end)
+        if not match:
+            break
+        prefix_end = match.end()
+
+    visible = content[prefix_end:].strip()
+    if not visible:
+        return None
+
+    # Strip at most one surrounding Markdown code fence (greedy inner match so
+    # backticks inside a JSON string argument don't truncate the body).
+    fence_match = _MARKDOWN_CODE_FENCE_RE.fullmatch(visible)
+    candidate = fence_match.group(1).strip() if fence_match else visible
+    if not (candidate.startswith("{") and candidate.endswith("}")):
+        return None
+
+    try:
+        parsed = json.loads(
+            candidate,
+            object_pairs_hook=_reject_duplicate_json_keys,
+            parse_constant=_reject_json_constant,
+        )
+    except (json.JSONDecodeError, ValueError, TypeError):
+        return None
+
+    if not isinstance(parsed, dict) or len(parsed) != 2 or "name" not in parsed:
+        return None
+
+    other_keys = parsed.keys() - {"name"}
+    arg_key = next(iter(other_keys))
+    if arg_key not in _TEXT_TOOL_CALL_ARG_KEYS:
+        return None
+
+    tool_name = parsed["name"]
+    tool_args = parsed[arg_key]
+    if not isinstance(tool_name, str) or tool_name not in valid_tool_names:
+        return None
+    if not isinstance(tool_args, dict):
+        return None
+
+    try:
+        args_json = json.dumps(tool_args, ensure_ascii=False)
+    except (TypeError, ValueError):
+        return None
+
+    tool_call = SimpleNamespace(
+        id=f"call_{uuid.uuid4().hex[:12]}",
+        type="function",
+        function=SimpleNamespace(name=tool_name, arguments=args_json),
+    )
+    return tool_call, content[:prefix_end].rstrip()
+
+
+def _apply_text_tool_call(assistant_message: Any, tool_call: Any, remaining_content: str) -> None:
+    """Make a reply whose text was a tool call carry that call instead of the text.
+
+    The Responses transport also keeps the reply's raw output-text items in
+    ``provider_data["codex_message_items"]`` and replays them verbatim, so the
+    text would come back as a visible answer next to the converted call.
+    Reasoning items and other provider metadata are kept.
+    """
+    assistant_message.tool_calls = [tool_call]
+    assistant_message.content = remaining_content
+    provider_data = getattr(assistant_message, "provider_data", None)
+    if isinstance(provider_data, dict) and "codex_message_items" in provider_data:
+        assistant_message.provider_data = {
+            key: value for key, value in provider_data.items() if key != "codex_message_items"
+        }
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"non-standard JSON constant: {token}")
 
 
 def _content_policy_blocked_result(
@@ -5455,6 +5572,26 @@ def run_conversation(
             elif hasattr(agent, "_codex_incomplete_retries"):
                 agent._codex_incomplete_retries = 0
             
+            # FORK-LOCAL (#33): rescue a plain-text JSON tool call emitted
+            # with no structured tool_calls so it runs through the normal
+            # tool-call path unchanged (validation, approvals, sandbox, budgets).
+            if (
+                not assistant_message.tool_calls
+                and getattr(agent, "_text_tool_call_fallback", True)
+            ):
+                _parsed_text_tc = _parse_plain_text_tool_call(
+                    getattr(assistant_message, "content", None),
+                    agent.valid_tool_names,
+                )
+                if _parsed_text_tc is not None:
+                    _text_tc, _remaining_content = _parsed_text_tc
+                    _apply_text_tool_call(assistant_message, _text_tc, _remaining_content)
+                    finish_reason = "tool_calls"
+                    logger.info(
+                        "Converted plain-text tool call to structured call: %s",
+                        _text_tc.function.name,
+                    )
+
             # Check for tool calls
             if assistant_message.tool_calls:
                 if not agent.quiet_mode:

@@ -1736,6 +1736,10 @@ def init_agent(
     # line).  Useful for users on exotic setups where the probe heuristics
     # are noisy.
     agent._environment_probe = bool(_agent_section.get("environment_probe", True))
+
+    # FORK-LOCAL (#33): Convert a plain-text JSON tool call emitted with no
+    # structured tool_calls into one structured tool call on the normal path.
+    agent._text_tool_call_fallback = bool(_agent_section.get("text_tool_call_fallback", True))
     # Warm the probe off-thread: it shells out to python3/pip (~0.5s of
     # subprocess round-trips) and its result lands in the FIRST system
     # prompt build, which sits on the time-to-first-token critical path.
