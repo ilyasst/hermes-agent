@@ -125,6 +125,29 @@ def test_os_killpg_blocks_foreign_pgid():
 # ──────────────────── subprocess regex bypasses ────────────────
 
 
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        ["codex-guard-probe/codex", "app-server"],
+        ["codex-guard-probe/codex", "app-server", "-c", "sandbox_mode=x"],
+        ["env", "A=1", "codex-guard-probe/codex", "app-server"],
+        "codex-guard-probe/codex app-server",
+    ],
+)
+def test_codex_app_server_blocked(cmd):
+    """The path does not exist, so a weakened guard fails here with
+    FileNotFoundError instead of starting the developer's real Codex."""
+    with pytest.raises(RuntimeError, match="live-system guard"):
+        subprocess.Popen(cmd)
+
+
+def test_codex_client_cannot_start_real_app_server():
+    from agent.transports.codex_app_server import CodexAppServerClient
+
+    with pytest.raises(RuntimeError, match="live-system guard"):
+        CodexAppServerClient(codex_bin="codex-guard-probe/codex")
+
+
 def test_subprocess_run_systemctl_restart_blocked():
     with pytest.raises(RuntimeError, match="live-system guard"):
         subprocess.run(["systemctl", "--user", "restart", "hermes-gateway"])

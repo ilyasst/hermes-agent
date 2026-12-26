@@ -18,6 +18,8 @@ from unittest.mock import MagicMock
 
 import pytest
 
+pytestmark = pytest.mark.usefixtures("restore_hermes_modules")
+
 
 def _fresh_run_agent(hermes_home):
     for mod in list(sys.modules):

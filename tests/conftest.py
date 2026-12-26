@@ -707,6 +707,40 @@ def pytest_collection_modifyitems(config, items):  # noqa: D401 — pytest hook
             item.add_marker(skip_marker)
 
 
+def _is_hermes_module(name: str) -> bool:
+    # model_tools keeps a reference to the tools.registry it was imported with.
+    return name in {"run_agent", "model_tools"} or name.startswith(
+        ("agent.", "tools.", "hermes_")
+    )
+
+
+@pytest.fixture
+def restore_hermes_modules():
+    """Put the original Hermes modules back after a test that re-imports them.
+
+    Required for any test that deletes Hermes modules from ``sys.modules``.
+    Test files collected in the same process hold references to the original
+    classes. If the fresh copies stay loaded, their monkeypatches land on
+    classes nothing uses any more, and the real code runs instead of the fake.
+    """
+    saved = {n: m for n, m in sys.modules.items() if _is_hermes_module(n)}
+    yield
+    for name in [n for n in sys.modules if _is_hermes_module(n)]:
+        mod = sys.modules.pop(name)
+        # A module first imported by the test must not stay reachable through
+        # its package, or ``from agent import x`` would return the stale copy.
+        parent, _, child = name.rpartition(".")
+        package = sys.modules.get(parent)
+        if name not in saved and package and getattr(package, child, None) is mod:
+            delattr(package, child)
+    sys.modules.update(saved)
+    # Importing a submodule also rebinds it as an attribute of its package.
+    for name, mod in saved.items():
+        parent, _, child = name.rpartition(".")
+        if parent in sys.modules:
+            setattr(sys.modules[parent], child, mod)
+
+
 @pytest.fixture(autouse=True)
 def _live_system_guard(request, monkeypatch):
     """Block real os.kill / systemctl / gateway-pid scans during tests.
@@ -723,6 +757,7 @@ def _live_system_guard(request, monkeypatch):
       • os.system / os.popen
       • pty.spawn
       • asyncio.create_subprocess_exec / create_subprocess_shell
+    Starting the real ``codex app-server`` is blocked too.
     Subprocess inspection looks at the WHOLE command string (not just
     tokens[0]), so ``bash -c "systemctl restart hermes-gateway"``,
     ``sudo systemctl ...``, ``env systemctl ...``, ``setsid systemctl ...``
@@ -896,7 +931,25 @@ def _live_system_guard(request, monkeypatch):
                     return True
         return False
 
+    def _is_codex_app_server(cmd) -> bool:
+        """True for ``codex app-server``, by bare name or by path."""
+        tokens = _cmd_to_string(cmd).replace("\\", "/").split()
+        return "app-server" in tokens and any(
+            tok.rsplit("/", 1)[-1].lower() in {"codex", "codex.exe", "codex.cmd"}
+            for tok in tokens
+        )
+
     def _check_subprocess_cmd(name, cmd):
+        # The real app-server logs in with the developer's own Codex account:
+        # every turn becomes a chat in their history and can spend their quota.
+        if _is_codex_app_server(cmd):
+            raise RuntimeError(
+                f"tests/conftest.py live-system guard: blocked "
+                f"subprocess.{name}({cmd!r}) — would open real chats on the "
+                "developer's Codex account. Fake CodexAppServerSession or "
+                "subprocess.Popen in the test. If the test already does, "
+                "another test in this process has probably reloaded the module."
+            )
         if _is_blocked_systemctl(cmd):
             raise RuntimeError(
                 f"tests/conftest.py live-system guard: blocked "
