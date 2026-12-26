@@ -708,7 +708,10 @@ def pytest_collection_modifyitems(config, items):  # noqa: D401 — pytest hook
 
 
 def _is_hermes_module(name: str) -> bool:
-    return name == "run_agent" or name.startswith(("agent.", "tools.", "hermes_"))
+    # model_tools keeps a reference to the tools.registry it was imported with.
+    return name in {"run_agent", "model_tools"} or name.startswith(
+        ("agent.", "tools.", "hermes_")
+    )
 
 
 @pytest.fixture
@@ -723,7 +726,13 @@ def restore_hermes_modules():
     saved = {n: m for n, m in sys.modules.items() if _is_hermes_module(n)}
     yield
     for name in [n for n in sys.modules if _is_hermes_module(n)]:
-        del sys.modules[name]
+        mod = sys.modules.pop(name)
+        # A module first imported by the test must not stay reachable through
+        # its package, or ``from agent import x`` would return the stale copy.
+        parent, _, child = name.rpartition(".")
+        package = sys.modules.get(parent)
+        if name not in saved and package and getattr(package, child, None) is mod:
+            delattr(package, child)
     sys.modules.update(saved)
     # Importing a submodule also rebinds it as an attribute of its package.
     for name, mod in saved.items():
